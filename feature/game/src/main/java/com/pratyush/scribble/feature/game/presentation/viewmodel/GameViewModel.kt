@@ -52,9 +52,14 @@ class GameViewModel(
 
     private val hasInitializedGame = java.util.concurrent.atomic.AtomicBoolean(false)
     private val hasAdvancedToWordSelection = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val isEnteringRoundResults = java.util.concurrent.atomic.AtomicBoolean(false)
     private val isAdvancingTurn = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastRevealedTurnId: String = ""
     private var roomDifficulty: WordDifficulty = WordDifficulty.MEDIUM
+
+    companion object {
+        const val ROUND_RESULTS_DURATION_SECONDS = 6
+    }
 
     val localPlayerId: String = authRepository?.currentUser?.value?.id ?: "p1"
 
@@ -243,6 +248,7 @@ class GameViewModel(
             currentTurnId = snapshot.turnId
             currentTurnDeadline = snapshot.turnDeadline
             hasAdvancedToWordSelection.set(false)
+            isEnteringRoundResults.set(false)
             isAdvancingTurn.set(false)
             // Turn changed -> re-listen to strokes for this turn
             observeStrokesForTurn(roomId, snapshot.turnId, isDrawer)
@@ -296,6 +302,8 @@ class GameViewModel(
                 maskedWord = masked,
                 displayedWord = displayed,
                 hasGuessedCorrectly = hasGuessed,
+                correctGuessCount = snapshot.correctGuessers.size,
+                totalGuesserCount = eligibleGuesserIds.size,
                 isRoundEnded = isRoundOver,
                 isGameFinished = isGameOver,
                 wordChoices = if (isDrawer) (if (isTurnChanged) emptyList() else current.wordChoices) else emptyList(),
@@ -314,15 +322,20 @@ class GameViewModel(
             }
         }
 
-        // Freeze drawing timer and advance turn immediately when all eligible guessers have guessed correctly
+        if (snapshot.phase == GamePhase.ROUND_RESULTS && snapshot.revealedWord.isNullOrBlank()) {
+            revealWordOnce(roomId)
+        }
+
+        // Freeze drawing timer and transition to ROUND_RESULTS when all eligible guessers have guessed correctly
         if (snapshot.phase == GamePhase.DRAWING && allGuessed) {
             currentTurnDeadline = 0L
             revealWordOnce(roomId)
             val isHost = _gameUiState.value.players.firstOrNull { it.id == localPlayerId }?.isHost == true
-            if (isHost && !isAdvancingTurn.get()) {
-                if (isAdvancingTurn.compareAndSet(false, true)) {
-                    viewModelScope.launch {
-                        gameRepository?.endTurnAndAdvance(roomId, "ALL_GUESSED")
+            if (isHost && isEnteringRoundResults.compareAndSet(false, true)) {
+                viewModelScope.launch {
+                    val res = gameRepository?.startRoundResults(roomId, ROUND_RESULTS_DURATION_SECONDS)
+                    if (res is AppResult.Error) {
+                        isEnteringRoundResults.set(false)
                     }
                 }
             }
@@ -330,19 +343,14 @@ class GameViewModel(
     }
 
     private fun revealWordOnce(roomId: String) {
-        if (_gameUiState.value.isLocalDrawer && lastRevealedTurnId != currentTurnId && authoritativeSecretWord.isNotBlank()) {
+        val isDrawer = _gameUiState.value.isLocalDrawer
+        val isHost = _gameUiState.value.players.firstOrNull { it.id == localPlayerId }?.isHost == true
+        if ((isDrawer || isHost) && lastRevealedTurnId != currentTurnId && authoritativeSecretWord.isNotBlank()) {
             lastRevealedTurnId = currentTurnId
-            val localPlayer = _gameUiState.value.players.firstOrNull { it.id == localPlayerId }
-                ?: Player(localPlayerId, "Drawer", AvatarId.FOX)
-            val msg = ChatMessage(
-                id = "reveal_${currentTurnId}_${System.currentTimeMillis()}",
-                senderId = localPlayerId,
-                senderName = localPlayer.name,
-                text = "The word was: ${authoritativeSecretWord.uppercase()}",
-                type = ChatMessageType.CORRECT_GUESS
-            )
+            val turnIdToReveal = currentTurnId
+            val wordToReveal = authoritativeSecretWord.uppercase()
             viewModelScope.launch {
-                gameRepository?.sendChatMessage(roomId, msg)
+                gameRepository?.revealWord(roomId, turnIdToReveal, wordToReveal)
             }
         }
     }
@@ -521,8 +529,21 @@ class GameViewModel(
                     when (capturedPhase) {
                         GamePhase.DRAWING -> {
                             revealWordOnce(capturedRoomId)
+                            if (isHost && isEnteringRoundResults.compareAndSet(false, true)) {
+                                val res = gameRepository?.startRoundResults(capturedRoomId, ROUND_RESULTS_DURATION_SECONDS)
+                                if (res is AppResult.Error) {
+                                    isEnteringRoundResults.set(false)
+                                    currentTurnDeadline = System.currentTimeMillis() + 500L
+                                }
+                            }
+                        }
+                        GamePhase.ROUND_RESULTS -> {
                             if (isHost && isAdvancingTurn.compareAndSet(false, true)) {
-                                gameRepository?.endTurnAndAdvance(capturedRoomId, "TIME_EXPIRED")
+                                val res = gameRepository?.endTurnAndAdvance(capturedRoomId, "ROUND_RESULTS_COMPLETE")
+                                if (res is AppResult.Error) {
+                                    isAdvancingTurn.set(false)
+                                    currentTurnDeadline = System.currentTimeMillis() + 500L
+                                }
                             }
                         }
                         GamePhase.SELECTING_WORD -> {
@@ -530,13 +551,20 @@ class GameViewModel(
                                 val fallback = _gameUiState.value.wordChoices.firstOrNull()?.word ?: "APPLE"
                                 onWordSelected(fallback)
                             } else if (isHost && isAdvancingTurn.compareAndSet(false, true)) {
-                                gameRepository?.endTurnAndAdvance(capturedRoomId, "SELECTION_EXPIRED")
+                                val res = gameRepository?.endTurnAndAdvance(capturedRoomId, "SELECTION_EXPIRED")
+                                if (res is AppResult.Error) {
+                                    isAdvancingTurn.set(false)
+                                    currentTurnDeadline = System.currentTimeMillis() + 500L
+                                }
                             }
                         }
                         GamePhase.COUNTDOWN -> {
-                            if (isHost && !hasAdvancedToWordSelection.get()) {
-                                hasAdvancedToWordSelection.set(true)
-                                gameRepository?.startWordSelection(capturedRoomId, 10)
+                            if (isHost && hasAdvancedToWordSelection.compareAndSet(false, true)) {
+                                val res = gameRepository?.startWordSelection(capturedRoomId, 10)
+                                if (res is AppResult.Error) {
+                                    hasAdvancedToWordSelection.set(false)
+                                    currentTurnDeadline = System.currentTimeMillis() + 500L
+                                }
                             }
                         }
                         else -> {}

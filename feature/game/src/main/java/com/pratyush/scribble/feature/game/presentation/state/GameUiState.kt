@@ -40,6 +40,8 @@ data class GameUiState(
     val chatMessages: List<ChatMessage> = emptyList(),
     val chatInput: String = "",
     val hasGuessedCorrectly: Boolean = false,
+    val correctGuessCount: Int = 0,
+    val totalGuesserCount: Int = 0,
     val isRoundEnded: Boolean = false,
     val isGameFinished: Boolean = false,
     val showLeaveConfirmationDialog: Boolean = false,

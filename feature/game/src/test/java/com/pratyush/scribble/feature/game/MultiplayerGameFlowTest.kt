@@ -242,4 +242,38 @@ class MultiplayerGameFlowTest {
         val messages = gameRepository.observeChatMessages(roomId).first()
         assertTrue(messages.any { it.text.contains("win by default", ignoreCase = true) })
     }
+
+    @Test
+    fun `startRoundResults transitions DRAWING to ROUND_RESULTS and preserves revealedWord`() = runBlocking {
+        gameRepository.initializeGame(
+            roomId = roomId,
+            players = listOf(p1, p2, p3),
+            totalRounds = 3,
+            drawTimeSeconds = 60,
+            difficulty = WordDifficulty.MEDIUM
+        )
+        gameRepository.selectWord(roomId, "p1", "ELEPHANT", WordDifficulty.MEDIUM, 60)
+
+        // Drawer reveals word and host transitions to ROUND_RESULTS
+        gameRepository.revealWord(roomId, "turn_1", "elephant")
+        gameRepository.startRoundResults(roomId, durationSeconds = 4)
+
+        val revealState = gameRepository.observeGameState(roomId).first()
+        assertEquals(GamePhase.ROUND_RESULTS, revealState?.phase)
+        assertEquals("ELEPHANT", revealState?.revealedWord)
+
+        // Duplicate startRoundResults call is a no-op once already in ROUND_RESULTS
+        val prevDeadline = revealState?.turnDeadline
+        gameRepository.startRoundResults(roomId, durationSeconds = 10)
+        val afterDup = gameRepository.observeGameState(roomId).first()
+        assertEquals(GamePhase.ROUND_RESULTS, afterDup?.phase)
+        assertEquals(prevDeadline, afterDup?.turnDeadline)
+
+        // Advancing from ROUND_RESULTS clears revealedWord and moves to next drawer
+        gameRepository.endTurnAndAdvance(roomId, "ROUND_RESULTS_COMPLETE")
+        val nextTurn = gameRepository.observeGameState(roomId).first()
+        assertEquals(GamePhase.SELECTING_WORD, nextTurn?.phase)
+        assertEquals("p2", nextTurn?.drawerId)
+        assertNull(nextTurn?.revealedWord)
+    }
 }

@@ -73,6 +73,7 @@ import com.pratyush.scribble.feature.game.presentation.component.GameCountdownOv
 import com.pratyush.scribble.feature.game.presentation.component.LeaveGameConfirmationDialog
 import com.pratyush.scribble.feature.game.presentation.component.ScribbleDrawingCanvas
 import com.pratyush.scribble.feature.game.presentation.component.WordSelectionModal
+import com.pratyush.scribble.feature.game.presentation.component.WordRevealOverlay
 import com.pratyush.scribble.feature.game.presentation.state.DrawingCanvasState
 import com.pratyush.scribble.feature.game.presentation.state.GameUiState
 
@@ -449,6 +450,18 @@ fun GameScreen(
                     isDrawer = uiState.isLocalDrawer,
                     onWordSelected = onWordSelected,
                     drawerName = uiState.drawerPlayer?.name,
+                    remainingSeconds = uiState.remainingTimeSeconds
+                )
+            }
+
+            // Dramatic Word Reveal Overlay (Presented at the end of every drawing phase)
+            if (uiState.phase == GamePhase.ROUND_RESULTS && !uiState.isGameFinished) {
+                WordRevealOverlay(
+                    revealedWord = uiState.displayedWord,
+                    round = uiState.currentRound,
+                    totalRounds = uiState.totalRounds,
+                    correctGuessCount = uiState.correctGuessCount,
+                    totalGuesserCount = uiState.totalGuesserCount,
                     remainingSeconds = uiState.remainingTimeSeconds
                 )
             }

@@ -600,6 +600,58 @@ class FirebaseGameRepository(
 
     }
 
+    override suspend fun revealWord(
+        roomId: String,
+        turnId: String,
+        word: String
+    ): AppResult<Unit> = suspendCancellableCoroutine { cont ->
+        val upperWord = word.trim().uppercase()
+        if (upperWord.isEmpty()) {
+            cont.resume(AppResult.Success(Unit))
+            return@suspendCancellableCoroutine
+        }
+        val gameStateRef = roomsRef.child(roomId).child("gameState")
+        gameStateRef.child("turnId").addListenerForSingleValueEvent(object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val activeTurnId = snapshot.getValue(String::class.java)
+                if (activeTurnId != turnId) {
+                    cont.resume(AppResult.Success(Unit))
+                    return
+                }
+                gameStateRef.child("revealedWord").setValue(upperWord) { error, _ ->
+                    if (error != null) {
+                        cont.resume(AppResult.Error(error.message))
+                    } else {
+                        cont.resume(AppResult.Success(Unit))
+                    }
+                }
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                cont.resume(AppResult.Error(error.message))
+            }
+        })
+    }
+
+    override suspend fun startRoundResults(
+        roomId: String,
+        durationSeconds: Int
+    ): AppResult<Unit> = suspendCancellableCoroutine { cont ->
+        val deadline = System.currentTimeMillis() + (durationSeconds * 1000L)
+        val updates = mapOf<String, Any?>(
+            "phase" to GamePhase.ROUND_RESULTS.name,
+            "turnDeadline" to deadline
+        )
+        roomsRef.child(roomId).child("gameState").updateChildren(updates) { error, _ ->
+            if (error != null) {
+                Log.e(TAG, "startRoundResults updateChildren failed: ${error.message}", error.toException())
+                cont.resume(AppResult.Error(error.message))
+            } else {
+                cont.resume(AppResult.Success(Unit))
+            }
+        }
+    }
+
     override suspend fun endTurnAndAdvance(
         roomId: String,
         reason: String
@@ -607,6 +659,10 @@ class FirebaseGameRepository(
         val gameStateRef = roomsRef.child(roomId).child("gameState")
         gameStateRef.runTransaction(object : Transaction.Handler {
             override fun doTransaction(currentData: MutableData): Transaction.Result {
+                if (currentData.value == null) {
+                    // Initial optimistic pass with empty local cache: let Firebase fetch server data and retry
+                    return Transaction.success(currentData)
+                }
                 val gameState = currentData.getValue(FirebaseGameStateDto::class.java)
                     ?: return Transaction.abort()
 

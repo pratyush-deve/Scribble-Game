@@ -286,6 +286,26 @@ class FakeGameRepository(
         return AppResult.Success(Unit)
     }
 
+    override suspend fun revealWord(roomId: String, turnId: String, word: String): AppResult<Unit> {
+        val stateFlow = gameStateFlows[roomId] ?: return AppResult.Error("Game not found")
+        val state = stateFlow.value ?: return AppResult.Error("State not found")
+        if (state.turnId == turnId) {
+            stateFlow.value = state.copy(revealedWord = word.trim().uppercase())
+        }
+        return AppResult.Success(Unit)
+    }
+
+    override suspend fun startRoundResults(roomId: String, durationSeconds: Int): AppResult<Unit> {
+        val stateFlow = gameStateFlows[roomId] ?: return AppResult.Error("Game not found")
+        val state = stateFlow.value ?: return AppResult.Error("State not found")
+        if (state.phase != GamePhase.DRAWING) return AppResult.Success(Unit)
+        stateFlow.value = state.copy(
+            phase = GamePhase.ROUND_RESULTS,
+            turnDeadline = System.currentTimeMillis() + (durationSeconds * 1000L)
+        )
+        return AppResult.Success(Unit)
+    }
+
     override suspend fun endTurnAndAdvance(roomId: String, reason: String): AppResult<Unit> {
         val stateFlow = gameStateFlows[roomId] ?: return AppResult.Error("Game not found")
         val state = stateFlow.value ?: return AppResult.Error("State not found")

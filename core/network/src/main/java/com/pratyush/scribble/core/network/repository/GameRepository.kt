@@ -54,6 +54,8 @@ interface GameRepository {
         difficulty: WordDifficulty
     ): AppResult<Unit>
 
+    suspend fun revealWord(roomId: String, turnId: String, word: String): AppResult<Unit> = AppResult.Success(Unit)
+    suspend fun startRoundResults(roomId: String, durationSeconds: Int = 4): AppResult<Unit> = AppResult.Success(Unit)
     suspend fun endTurnAndAdvance(roomId: String, reason: String = "TIME_EXPIRED"): AppResult<Unit>
     suspend fun handlePlayerDeparture(roomId: String, departingPlayerId: String): AppResult<Unit>
     suspend fun cleanupGame(roomId: String): AppResult<Unit>
