@@ -24,4 +24,7 @@ sealed interface ScreenDestination {
 
     @Serializable
     data class Results(val roomCode: String, val winReason: String? = null) : ScreenDestination
+
+    @Serializable
+    data object Practice : ScreenDestination
 }

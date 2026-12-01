@@ -8,7 +8,8 @@ data class WordBankEntry(
     val word: String,
     val difficulty: WordDifficulty,
     val category: String,
-    val packVersion: Int = 1
+    val packVersion: Int = 1,
+    val quickDrawLabel: String? = null
 ) {
     fun toWordChoice(): WordChoice {
         return WordChoice(

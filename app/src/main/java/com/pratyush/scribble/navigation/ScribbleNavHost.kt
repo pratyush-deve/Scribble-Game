@@ -55,6 +55,12 @@ fun ScribbleNavHost(
     val gameRepository = androidx.compose.runtime.remember {
         com.pratyush.scribble.core.network.di.NetworkModule.provideGameRepository()
     }
+    val practiceRecognitionEngine = androidx.compose.runtime.remember(context) {
+        com.pratyush.scribble.feature.game.ml.DrawingRecognitionEngine(context.applicationContext)
+    }
+    androidx.compose.runtime.DisposableEffect(practiceRecognitionEngine) {
+        onDispose { practiceRecognitionEngine.close() }
+    }
 
     val authState by authRepository.authState.collectAsStateWithLifecycle()
 
@@ -126,7 +132,8 @@ fun ScribbleNavHost(
                 },
                 onDismissDialogs = homeViewModel::onDismissDialogs,
                 onUpgradeToGoogleClicked = { homeViewModel.onUpgradeToGoogleClicked(activityContext) },
-                onDismissGuestLimitDialog = homeViewModel::onDismissGuestLimitDialog
+                onDismissGuestLimitDialog = homeViewModel::onDismissGuestLimitDialog,
+                onPracticeModeClicked = { navController.navigate(ScreenDestination.Practice) }
             )
         }
 
@@ -270,6 +277,35 @@ fun ScribbleNavHost(
                 uiState = uiState,
                 onPlayAgain = resultsViewModel::onToggleVotePlayAgain,
                 onReturnToHome = resultsViewModel::onReturnToHome
+            )
+        }
+
+        composable<ScreenDestination.Practice> {
+            val practiceViewModel = viewModel {
+                com.pratyush.scribble.feature.game.practice.PracticeViewModel(
+                    recognitionEngine = practiceRecognitionEngine
+                )
+            }
+            val uiState by practiceViewModel.uiState.collectAsStateWithLifecycle()
+            val canvasState by practiceViewModel.canvasState.collectAsStateWithLifecycle()
+
+            com.pratyush.scribble.feature.game.practice.PracticeScreen(
+                uiState = uiState,
+                canvasState = canvasState,
+                onNavigateBack = { navController.popBackStack() },
+                onStrokeCompleted = practiceViewModel::onStrokeCompleted,
+                onEraserDragSegment = practiceViewModel::onEraserDragSegment,
+                onEraserGestureCompleted = practiceViewModel::onEraserGestureCompleted,
+                onToolSelected = practiceViewModel::onToolSelected,
+                onColorSelected = practiceViewModel::onColorSelected,
+                onStrokeWidthSelected = practiceViewModel::onStrokeWidthSelected,
+                onUndo = practiceViewModel::onUndoClicked,
+                onClear = practiceViewModel::onClearClicked,
+                onCheckDrawingClicked = practiceViewModel::onCheckDrawingClicked,
+                onRetryClicked = practiceViewModel::onRetryClicked,
+                onNextWordClicked = practiceViewModel::onNextWordClicked,
+                onDismissResultSheet = practiceViewModel::onDismissResultSheet,
+                onReopenResultSheet = practiceViewModel::onReopenResultSheet
             )
         }
     }

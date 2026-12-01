@@ -74,7 +74,8 @@ fun HomeScreen(
     onHowToPlayClicked: () -> Unit = {},
     onDismissHowToPlay: () -> Unit = onDismissDialogs,
     onUpgradeToGoogleClicked: () -> Unit = {},
-    onDismissGuestLimitDialog: () -> Unit = onDismissDialogs
+    onDismissGuestLimitDialog: () -> Unit = onDismissDialogs,
+    onPracticeModeClicked: () -> Unit = {}
 ) {
     ScribbleScreenContainer(
         modifier = modifier,
@@ -221,6 +222,26 @@ fun HomeScreen(
                     .padding(end = 20.dp),
                 animationAlpha = 0.50f,
                 onClick = onHowToPlayClicked
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            HomeActionCard(
+                title = "Practice Mode",
+                subtitle = "Draw anything. Let AI evaluate your drawing.",
+                icon = Icons.Default.Brush,
+                accentColor = Color(0xFFEC4899),
+                accentLightColor = Color(0xFFF472B6),
+                gradientColors = listOf(Color(0xFF2B1438), Color(0xFF15182B)),
+                animationAssetName = "practice.json",
+                animationContentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                animationAlignment = Alignment.CenterEnd,
+                animationModifier = Modifier
+                    .fillMaxHeight()
+                    .padding(vertical = 8.dp)
+                    .padding(end = 16.dp),
+                animationAlpha = 0.55f,
+                onClick = onPracticeModeClicked
             )
 
             Spacer(modifier = Modifier.height(28.dp))
