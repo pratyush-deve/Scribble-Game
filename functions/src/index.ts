@@ -160,6 +160,12 @@ export const submitPlayAgainVote = onCall(async (request) => {
   }
 
   if (sessionClosed) {
+    await db.ref(`roomTimers/${roomId}`).update({
+      ...(updatedRoom.code ? { code: updatedRoom.code } : {}),
+      status: "CLOSED",
+      closedAt: updatedRoom.closedAt || Date.now(),
+      replayStatus: "CLOSED",
+    }).catch(() => null);
     if (updatedRoom.code) {
       try {
         const codeSnap = await db.ref(`roomCodes/${updatedRoom.code}`).once("value");
@@ -180,6 +186,13 @@ export const submitPlayAgainVote = onCall(async (request) => {
   if (restartTriggered) {
     // Clean up old secrets for this room
     await db.ref(`gameSecrets/${roomId}`).remove().catch(() => null);
+    await db.ref(`roomTimers/${roomId}`).update({
+      ...(updatedRoom.code ? { code: updatedRoom.code } : {}),
+      status: "IN_PROGRESS",
+      lastActivityAt: Date.now(),
+      replayStatus: "RESTARTED",
+      replayDeadline: null,
+    }).catch(() => null);
     return {
       status: "RESTARTED",
       restarted: true,
@@ -187,6 +200,14 @@ export const submitPlayAgainVote = onCall(async (request) => {
       requiredMajority: requiredVotesCount,
     };
   }
+
+  await db.ref(`roomTimers/${roomId}`).update({
+    ...(updatedRoom.code ? { code: updatedRoom.code } : {}),
+    status: "FINISHED",
+    replayStatus: "VOTING",
+    replayDeadline: updatedRoom.replayVoting?.deadline || null,
+    lastActivityAt: Date.now(),
+  }).catch(() => null);
 
   return {
     status: "VOTING",
@@ -256,6 +277,12 @@ export const finalizeReplaySession = onCall(async (request) => {
   await db.ref(`rooms/${roomId}/replayVoting/status`).set("CLOSED");
   await db.ref(`rooms/${roomId}/replayVoting/failed`).set(true);
   await db.ref(`gameSecrets/${roomId}`).remove().catch(() => null);
+  await db.ref(`roomTimers/${roomId}`).update({
+    ...(room.code ? { code: room.code } : {}),
+    status: "CLOSED",
+    closedAt: now,
+    replayStatus: "CLOSED",
+  }).catch(() => null);
 
   return { status: "CLOSED", finalized: true };
 });
@@ -263,6 +290,8 @@ export const finalizeReplaySession = onCall(async (request) => {
 /**
  * Scheduled cleanup: runs every 1 minute to sweep expired replay sessions
  * and abandoned finished rooms where all clients disconnected.
+ * Reads the lightweight /roomTimers index instead of the full /rooms tree
+ * (which contains drawing strokes and chat logs).
  */
 export const checkReplayTimeouts = onSchedule(
   {
@@ -272,36 +301,36 @@ export const checkReplayTimeouts = onSchedule(
   },
   async () => {
     const db = admin.database();
-    const roomsSnap = await db.ref("rooms").once("value");
-    if (!roomsSnap.exists()) return;
+    const timersSnap = await db.ref("roomTimers").once("value");
+    if (!timersSnap.exists()) return;
 
     const now = Date.now();
     const promises: Promise<void>[] = [];
 
-    roomsSnap.forEach((child) => {
-      const room = child.val();
+    timersSnap.forEach((child) => {
+      const timer = child.val();
       const roomId = child.key;
-      if (!roomId || !room) return;
+      if (!roomId || !timer) return;
 
-      const isFinished = room.status === "FINISHED";
-      const isClosed = room.status === "CLOSED";
-      const voting = room.replayVoting || {};
+      const isFinished = timer.status === "FINISHED";
+      const isClosed = timer.status === "CLOSED";
 
       // 1. Voting deadline expired without restart
-      const deadlineExpired = voting.deadline && now >= voting.deadline && voting.status !== "RESTARTED";
+      const deadlineExpired =
+        timer.replayDeadline && now >= timer.replayDeadline && timer.replayStatus !== "RESTARTED";
 
       // 2. Room was closed for at least 20 seconds (allowing all clients to receive CLOSED event and navigate)
-      const closedExpired = isClosed && (room.closedAt ? (now - room.closedAt > 20000) : true);
+      const closedExpired = isClosed && (timer.closedAt ? (now - timer.closedAt > 20000) : true);
 
       // 3. Abandoned finished room without active replay activity for > 2 minutes
-      const finishedAbandoned = isFinished && room.lastActivityAt && (now - room.lastActivityAt > 120000);
+      const finishedAbandoned = isFinished && timer.lastActivityAt && (now - timer.lastActivityAt > 120000);
 
       if (closedExpired || (isFinished && deadlineExpired) || finishedAbandoned) {
         promises.push(
           (async () => {
             try {
               await db.ref(`rooms/${roomId}/status`).set("CLOSED");
-              await cleanupRoomAndCode(db, roomId, room.code);
+              await cleanupRoomAndCode(db, roomId, timer.code);
             } catch (err) {
               console.error(`Error cleaning up expired room ${roomId}:`, err);
             }
@@ -318,18 +347,29 @@ export const checkReplayTimeouts = onSchedule(
  * Helper to remove room and only delete the room-code if it points to this roomId.
  */
 async function cleanupRoomAndCode(db: admin.database.Database, roomId: string, roomCode?: string) {
-  if (roomCode) {
+  let effectiveCode = roomCode;
+  if (!effectiveCode) {
     try {
-      const codeSnap = await db.ref(`roomCodes/${roomCode}`).once("value");
+      const codeValSnap = await db.ref(`rooms/${roomId}/code`).once("value");
+      effectiveCode = codeValSnap.val() || undefined;
+    } catch (err) {
+      console.warn(`Could not read code for room ${roomId}:`, err);
+    }
+  }
+
+  if (effectiveCode) {
+    try {
+      const codeSnap = await db.ref(`roomCodes/${effectiveCode}`).once("value");
       if (codeSnap.val() === roomId) {
-        await db.ref(`roomCodes/${roomCode}`).remove();
+        await db.ref(`roomCodes/${effectiveCode}`).remove();
       }
     } catch (err) {
-      console.warn(`Could not remove roomCode ${roomCode}:`, err);
+      console.warn(`Could not remove roomCode ${effectiveCode}:`, err);
     }
   }
 
   await db.ref(`gameSecrets/${roomId}`).remove().catch(() => null);
+  await db.ref(`roomTimers/${roomId}`).remove().catch(() => null);
   await db.ref(`rooms/${roomId}`).remove().catch(() => null);
 }
 
@@ -665,17 +705,30 @@ export const cleanupAbandonedGuestAccounts = onSchedule(
       return;
     }
 
-    // Fetch active room player IDs to make sure none of these guests are currently in an active game
-    const activeRoomsSnap = await db.ref("rooms").once("value");
-    const activePlayerUids = new Set<string>();
-    if (activeRoomsSnap.exists()) {
-      activeRoomsSnap.forEach((roomSnap) => {
-        const room = roomSnap.val();
-        if (room && (room.status === "WAITING" || room.status === "IN_PROGRESS") && room.players) {
-          Object.keys(room.players).forEach((pid) => activePlayerUids.add(pid));
+    // Fetch active room player IDs via /roomTimers + /rooms/{roomId}/players (avoiding full /rooms download)
+    const timersSnap = await db.ref("roomTimers").once("value");
+    const activeRoomIds: string[] = [];
+    if (timersSnap.exists()) {
+      timersSnap.forEach((timerSnap) => {
+        const timer = timerSnap.val();
+        const roomId = timerSnap.key;
+        if (roomId && timer && (timer.status === "WAITING" || timer.status === "IN_PROGRESS")) {
+          activeRoomIds.push(roomId);
         }
       });
     }
+
+    const activePlayerUids = new Set<string>();
+    await Promise.all(
+      activeRoomIds.map(async (roomId) => {
+        const playersSnap = await db.ref(`rooms/${roomId}/players`).once("value");
+        if (playersSnap.exists()) {
+          playersSnap.forEach((pSnap) => {
+            if (pSnap.key) activePlayerUids.add(pSnap.key);
+          });
+        }
+      })
+    );
 
     const batch = firestore.batch();
     const deletedUids: string[] = [];

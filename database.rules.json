@@ -118,6 +118,12 @@
         }
       }
     },
+    "roomTimers": {
+      ".read": "false",
+      "$roomId": {
+        ".write": "auth != null"
+      }
+    },
     "gameSecrets": {
       "$roomId": {
         "$playerId": {

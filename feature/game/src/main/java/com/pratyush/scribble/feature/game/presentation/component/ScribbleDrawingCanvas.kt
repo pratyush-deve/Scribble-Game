@@ -32,6 +32,52 @@ import com.pratyush.scribble.core.model.DrawingReaction
 import com.pratyush.scribble.core.model.DrawingStroke
 import com.pratyush.scribble.core.model.DrawingTool
 
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+private const val MIN_POINT_DISTANCE_SQ = 0.004f * 0.004f
+private const val RDP_EPSILON = 0.002f
+
+/**
+ * Ramer-Douglas-Peucker polyline simplification in normalized [0, 1] canvas coordinates.
+ * Removes redundant collinear points while preserving curves and corners within [epsilon].
+ */
+internal fun simplifyStrokePoints(points: List<DrawingPoint>, epsilon: Float = RDP_EPSILON): List<DrawingPoint> {
+    if (points.size <= 2) return points
+
+    val first = points.first()
+    val last = points.last()
+    val dx = last.x - first.x
+    val dy = last.y - first.y
+    val lineLen = sqrt(dx * dx + dy * dy)
+
+    var maxDist = 0f
+    var maxIndex = 0
+
+    for (i in 1 until points.lastIndex) {
+        val p = points[i]
+        val dist = if (lineLen == 0f) {
+            val px = p.x - first.x
+            val py = p.y - first.y
+            sqrt(px * px + py * py)
+        } else {
+            abs(dy * p.x - dx * p.y + last.x * first.y - last.y * first.x) / lineLen
+        }
+        if (dist > maxDist) {
+            maxDist = dist
+            maxIndex = i
+        }
+    }
+
+    return if (maxDist > epsilon) {
+        val left = simplifyStrokePoints(points.subList(0, maxIndex + 1), epsilon)
+        val right = simplifyStrokePoints(points.subList(maxIndex, points.size), epsilon)
+        left.dropLast(1) + right
+    } else {
+        listOf(first, last)
+    }
+}
+
 @Composable
 fun ScribbleDrawingCanvas(
     strokes: List<DrawingStroke>,
@@ -100,7 +146,17 @@ fun ScribbleDrawingCanvas(
                                     )
                                     prevEraserPoint = currentPoint
                                 } else {
-                                    activePoints = activePoints + currentPoint
+                                    val lastPoint = activePoints.lastOrNull()
+                                    val shouldAdd = if (lastPoint == null) {
+                                        true
+                                    } else {
+                                        val dx = currentPoint.x - lastPoint.x
+                                        val dy = currentPoint.y - lastPoint.y
+                                        (dx * dx + dy * dy) >= MIN_POINT_DISTANCE_SQ
+                                    }
+                                    if (shouldAdd) {
+                                        activePoints = activePoints + currentPoint
+                                    }
                                 }
                             },
                             onDragEnd = {
@@ -108,9 +164,10 @@ fun ScribbleDrawingCanvas(
                                     prevEraserPoint = null
                                     onEraserGestureCompleted()
                                 } else if (activePoints.isNotEmpty()) {
+                                    val simplified = simplifyStrokePoints(activePoints)
                                     val stroke = DrawingStroke(
                                         id = "stroke_${System.currentTimeMillis()}_${(1000..9999).random()}",
-                                        points = activePoints,
+                                        points = simplified,
                                         colorArgb = currentColor.toArgb().toLong(),
                                         strokeWidth = currentStrokeWidth,
                                         tool = DrawingTool.PEN

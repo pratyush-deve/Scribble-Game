@@ -76,6 +76,7 @@ class GameViewModel(
     private var preEraserGestureSnapshot: List<DrawingStroke>? = null
 
     private var timerJob: Job? = null
+    private var multiplayerObserveJob: Job? = null
     private var strokesObserveJob: Job? = null
     private var reactionsObserveJob: Job? = null
     private var isSubmittingReaction: Boolean = false
@@ -148,7 +149,8 @@ class GameViewModel(
         val gameRepo = gameRepository ?: return
         val roomRepo = roomRepository ?: return
 
-        viewModelScope.launch {
+        multiplayerObserveJob?.cancel()
+        multiplayerObserveJob = viewModelScope.launch {
             val resolvedId = roomRepo.resolveRoomId(roomCode) ?: "room_$roomCode"
             activeRoomId = resolvedId
 
@@ -488,11 +490,16 @@ class GameViewModel(
         }
     }
 
-    override fun onCleared() {
-        super.onCleared()
+    private fun cancelActiveObservers() {
         timerJob?.cancel()
+        multiplayerObserveJob?.cancel()
         strokesObserveJob?.cancel()
         reactionsObserveJob?.cancel()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        cancelActiveObservers()
     }
 
     private fun startDeadlineTimer() {
@@ -617,7 +624,7 @@ class GameViewModel(
         if (isDepartureProcessed) return
         isDepartureProcessed = true
 
-        timerJob?.cancel()
+        cancelActiveObservers()
         _gameUiState.update { current ->
             current.copy(
                 showLeaveConfirmationDialog = false,

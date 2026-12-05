@@ -1,6 +1,7 @@
 package com.pratyush.scribble.core.network.repository
 
 import android.util.Log
+import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
@@ -47,6 +48,7 @@ class FirebaseGameRepository(
 
     private val roomsRef: DatabaseReference = database.getReference("rooms")
     private val secretsRef: DatabaseReference = database.getReference("gameSecrets")
+    private val roomTimersRef: DatabaseReference = database.getReference("roomTimers")
     private val usedWordIdsByRoom = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
 
     companion object {
@@ -108,56 +110,105 @@ class FirebaseGameRepository(
             return@callbackFlow
         }
         val strokesRef = roomsRef.child(roomId).child("drawing").child(turnId).child("strokes")
-        val listener = object : ValueEventListener {
-            override fun onDataChange(snapshot: DataSnapshot) {
-                val dtoList = mutableListOf<FirebaseStrokeDto>()
-                for (child in snapshot.children) {
-                    val dto = child.getValue(FirebaseStrokeDto::class.java) ?: continue
-                    if (!dto.deleted) {
-                        dtoList.add(dto)
-                    }
+        val strokesById = LinkedHashMap<String, FirebaseStrokeDto>()
+
+        fun emitSortedStrokes() {
+            val list = strokesById.values
+                .sortedBy { it.seq }
+                .map { it.toDrawingStroke() }
+            trySend(list)
+        }
+
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                val key = snapshot.key ?: return
+                val dto = snapshot.getValue(FirebaseStrokeDto::class.java) ?: return
+                if (dto.deleted) {
+                    strokesById.remove(key)
+                } else {
+                    strokesById[key] = dto
                 }
-                dtoList.sortBy { it.seq }
-                val list = dtoList.map { it.toDrawingStroke() }
-                trySend(list)
+                emitSortedStrokes()
             }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                val key = snapshot.key ?: return
+                val dto = snapshot.getValue(FirebaseStrokeDto::class.java) ?: return
+                if (dto.deleted) {
+                    strokesById.remove(key)
+                } else {
+                    strokesById[key] = dto
+                }
+                emitSortedStrokes()
+            }
+
+            override fun onChildRemoved(snapshot: DataSnapshot) {
+                val key = snapshot.key ?: return
+                if (strokesById.remove(key) != null) {
+                    emitSortedStrokes()
+                }
+            }
+
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
 
             override fun onCancelled(error: DatabaseError) {
                 close(error.toException())
             }
         }
-        strokesRef.addValueEventListener(listener)
+        strokesRef.addChildEventListener(listener)
         awaitClose { strokesRef.removeEventListener(listener) }
     }
 
     override fun observeChatMessages(roomId: String): Flow<List<ChatMessage>> = callbackFlow {
         val chatRef = roomsRef.child(roomId).child("chat")
-        val listener = object : ValueEventListener {
-            override fun onDataChange(snapshot: DataSnapshot) {
-                val list = mutableListOf<ChatMessage>()
-                for (child in snapshot.children) {
-                    val dto = child.getValue(FirebaseChatMessageDto::class.java) ?: continue
-                    val type = runCatching { ChatMessageType.valueOf(dto.type) }.getOrDefault(ChatMessageType.CHAT)
-                    list.add(
-                        ChatMessage(
-                            id = dto.id.ifEmpty { child.key.orEmpty() },
-                            senderId = dto.senderId,
-                            senderName = dto.senderName,
-                            text = dto.text,
-                            timestamp = dto.timestamp,
-                            type = type
-                        )
-                    )
-                }
-                list.sortBy { it.timestamp }
-                trySend(list)
+        val messagesById = LinkedHashMap<String, ChatMessage>()
+
+        fun parseMessage(snapshot: DataSnapshot): ChatMessage? {
+            val dto = snapshot.getValue(FirebaseChatMessageDto::class.java) ?: return null
+            val type = runCatching { ChatMessageType.valueOf(dto.type) }.getOrDefault(ChatMessageType.CHAT)
+            return ChatMessage(
+                id = dto.id.ifEmpty { snapshot.key.orEmpty() },
+                senderId = dto.senderId,
+                senderName = dto.senderName,
+                text = dto.text,
+                timestamp = dto.timestamp,
+                type = type
+            )
+        }
+
+        fun emitSortedMessages() {
+            trySend(messagesById.values.sortedBy { it.timestamp })
+        }
+
+        val listener = object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                val key = snapshot.key ?: return
+                val msg = parseMessage(snapshot) ?: return
+                messagesById[key] = msg
+                emitSortedMessages()
             }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                val key = snapshot.key ?: return
+                val msg = parseMessage(snapshot) ?: return
+                messagesById[key] = msg
+                emitSortedMessages()
+            }
+
+            override fun onChildRemoved(snapshot: DataSnapshot) {
+                val key = snapshot.key ?: return
+                if (messagesById.remove(key) != null) {
+                    emitSortedMessages()
+                }
+            }
+
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
 
             override fun onCancelled(error: DatabaseError) {
                 close(error.toException())
             }
         }
-        chatRef.addValueEventListener(listener)
+        chatRef.addChildEventListener(listener)
         awaitClose { chatRef.removeEventListener(listener) }
     }
 
@@ -476,6 +527,12 @@ class FirebaseGameRepository(
             if (error != null) {
                 cont.resume(AppResult.Error(error.message))
             } else {
+                roomTimersRef.child(roomId).updateChildren(
+                    mapOf(
+                        "status" to "IN_PROGRESS",
+                        "lastActivityAt" to ServerValue.TIMESTAMP
+                    )
+                )
                 cont.resume(AppResult.Success(Unit))
             }
         }
@@ -486,26 +543,33 @@ class FirebaseGameRepository(
         drawTimeSeconds: Int
     ): AppResult<Unit> = suspendCancellableCoroutine { cont ->
         val deadline = System.currentTimeMillis() + (drawTimeSeconds * 1000L)
-        val updates = mapOf(
-            "phase" to GamePhase.SELECTING_WORD.name,
-            "turnDeadline" to deadline
-        )
         val gameStateRef = roomsRef.child(roomId).child("gameState")
-        gameStateRef.runTransaction(object : Transaction.Handler {
-            override fun doTransaction(currentData: MutableData): Transaction.Result {
-                val currentPhase = currentData.child("phase").getValue(String::class.java)
+        gameStateRef.child("phase").addListenerForSingleValueEvent(object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                val currentPhase = snapshot.getValue(String::class.java)
                 if (currentPhase == GamePhase.MATCH_RESULTS.name) {
-                    return Transaction.abort()
+                    cont.resume(AppResult.Error("Match already finished"))
+                    return
                 }
-                currentData.child("phase").value = GamePhase.SELECTING_WORD.name
-                currentData.child("turnDeadline").value = deadline
-                return Transaction.success(currentData)
+                val updates = mapOf<String, Any>(
+                    "phase" to GamePhase.SELECTING_WORD.name,
+                    "turnDeadline" to deadline
+                )
+                gameStateRef.updateChildren(updates) { error, _ ->
+                    if (error != null) {
+                        Log.e(TAG, "startWordSelection updateChildren failed: ${error.message}", error.toException())
+                        cont.resume(AppResult.Error(error.message))
+                    } else {
+                        cont.resume(AppResult.Success(Unit))
+                    }
+                }
             }
-            override fun onComplete(error: DatabaseError?, committed: Boolean, currentData: DataSnapshot?) {
-                cont.resume(AppResult.Success(Unit))
+
+            override fun onCancelled(error: DatabaseError) {
+                Log.e(TAG, "startWordSelection phase read failed: ${error.message}", error.toException())
+                cont.resume(AppResult.Error(error.message))
             }
         })
-
     }
 
     override suspend fun ensureDrawerSecret(
@@ -746,6 +810,12 @@ class FirebaseGameRepository(
                     val phase = currentData?.child("phase")?.getValue(String::class.java)
                     if (phase == GamePhase.MATCH_RESULTS.name) {
                         roomsRef.child(roomId).child("status").setValue("FINISHED")
+                        roomTimersRef.child(roomId).updateChildren(
+                            mapOf(
+                                "status" to "FINISHED",
+                                "lastActivityAt" to ServerValue.TIMESTAMP
+                            )
+                        )
                     }
                     cont.resume(AppResult.Success(Unit))
                 }

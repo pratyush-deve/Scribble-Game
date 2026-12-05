@@ -37,6 +37,12 @@ class FirebaseRoomRepository(
 
     private val roomsRef: DatabaseReference = database.getReference("rooms")
     private val roomCodesRef: DatabaseReference = database.getReference("roomCodes")
+    private val roomTimersRef: DatabaseReference = database.getReference("roomTimers")
+
+    @Volatile
+    private var activePresenceListener: ValueEventListener? = null
+    @Volatile
+    private var activePresenceRoomId: String? = null
 
     override suspend fun createRoom(
         host: Player,
@@ -102,6 +108,13 @@ class FirebaseRoomRepository(
             }
 
             if (setSuccess) {
+                roomTimersRef.child(assignedRoomId).setValue(
+                    mapOf(
+                        "code" to generatedCode,
+                        "status" to "WAITING",
+                        "lastActivityAt" to now
+                    )
+                )
                 AppResult.Success(roomDto.toDomainRoom())
             } else {
                 roomCodesRef.child(generatedCode).removeValue()
@@ -233,24 +246,103 @@ class FirebaseRoomRepository(
         }
     }
 
+    /**
+     * Observes only the room metadata needed by [Room] (`status`, `settings`, `players`, `code`, `hostId`)
+     * instead of the entire `/rooms/{roomId}` node. This prevents `drawing`, `chat`, `gameState`,
+     * `reactions`, and `replayVoting` writes from triggering full-room re-downloads.
+     */
     override fun observeRoom(roomId: String): Flow<Room?> = callbackFlow {
-        val listener = object : ValueEventListener {
-            override fun onDataChange(snapshot: DataSnapshot) {
-                if (!snapshot.exists()) {
-                    trySend(null)
-                    return
-                }
-                val status = snapshot.child("status").getValue(String::class.java) ?: "WAITING"
-                if (status == "CLOSED") {
-                    trySend(null)
-                    return
-                }
+        val roomRef = roomsRef.child(roomId)
 
-                try {
-                    val room = parseRoomSnapshot(snapshot)
-                    trySend(room)
-                } catch (e: Exception) {
-                    android.util.Log.e("FirebaseRoomRepository", "Error parsing room snapshot", e)
+        var latestCode: String? = null
+        var codeLoaded = false
+        var latestHostId: String? = null
+        var hostIdLoaded = false
+        var latestStatus: String? = null
+        var statusLoaded = false
+        var latestSettings: RoomSettings? = null
+        var settingsLoaded = false
+        var latestPlayers: List<Player>? = null
+        var playersLoaded = false
+
+        fun emitRoomIfReady() {
+            if (!statusLoaded || !playersLoaded) return
+
+            val status = latestStatus
+            val players = latestPlayers.orEmpty()
+            if (status == null && players.isEmpty()) {
+                trySend(null)
+                return
+            }
+            if (status == "CLOSED") {
+                trySend(null)
+                return
+            }
+            if (!codeLoaded || !hostIdLoaded || !settingsLoaded) return
+
+            val effectiveStatus = status ?: "WAITING"
+            val phase = when (effectiveStatus) {
+                "WAITING" -> GamePhase.WAITING_FOR_PLAYERS
+                "IN_PROGRESS" -> GamePhase.DRAWING
+                "FINISHED" -> GamePhase.MATCH_RESULTS
+                else -> GamePhase.WAITING_FOR_PLAYERS
+            }
+
+            trySend(
+                Room(
+                    id = roomId,
+                    code = RoomCode(latestCode.orEmpty()),
+                    hostId = latestHostId.orEmpty(),
+                    players = players,
+                    settings = latestSettings ?: RoomSettings(),
+                    phase = phase
+                )
+            )
+        }
+
+        val codeListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                codeLoaded = true
+                latestCode = snapshot.getValue(String::class.java)
+                emitRoomIfReady()
+            }
+            override fun onCancelled(error: DatabaseError) {
+                codeLoaded = true
+                emitRoomIfReady()
+            }
+        }
+        val hostIdListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                hostIdLoaded = true
+                latestHostId = snapshot.getValue(String::class.java)
+                emitRoomIfReady()
+            }
+            override fun onCancelled(error: DatabaseError) {
+                hostIdLoaded = true
+                emitRoomIfReady()
+            }
+        }
+        roomRef.child("code").addListenerForSingleValueEvent(codeListener)
+        roomRef.child("hostId").addListenerForSingleValueEvent(hostIdListener)
+
+        val statusListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                statusLoaded = true
+                latestStatus = snapshot.getValue(String::class.java)
+                emitRoomIfReady()
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                close(error.toException())
+            }
+        }
+
+        val settingsListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                settingsLoaded = true
+                latestSettings = parseRoomSettings(snapshot)
+                if (settingsLoaded) {
+                    emitRoomIfReady()
                 }
             }
 
@@ -259,11 +351,30 @@ class FirebaseRoomRepository(
             }
         }
 
-        val ref = roomsRef.child(roomId)
-        ref.addValueEventListener(listener)
+        val playersListener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                playersLoaded = true
+                latestPlayers = parsePlayersSnapshot(snapshot, latestHostId.orEmpty())
+                emitRoomIfReady()
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                close(error.toException())
+            }
+        }
+
+        val statusRef = roomRef.child("status")
+        val settingsRef = roomRef.child("settings")
+        val playersRef = roomRef.child("players")
+
+        statusRef.addValueEventListener(statusListener)
+        settingsRef.addValueEventListener(settingsListener)
+        playersRef.addValueEventListener(playersListener)
 
         awaitClose {
-            ref.removeEventListener(listener)
+            statusRef.removeEventListener(statusListener)
+            settingsRef.removeEventListener(settingsListener)
+            playersRef.removeEventListener(playersListener)
         }
     }
 
@@ -300,6 +411,7 @@ class FirebaseRoomRepository(
                     if (!code.isNullOrBlank()) {
                         roomCodesRef.child(code).removeValue()
                     }
+                    roomTimersRef.child(roomId).removeValue()
                     roomRef.removeValue { error, _ ->
                         if (error != null) {
                             cont.resume(AppResult.Error(error.message))
@@ -434,6 +546,12 @@ class FirebaseRoomRepository(
                     if (error != null) {
                         cont.resume(AppResult.Error(error.message))
                     } else {
+                        roomTimersRef.child(roomId).updateChildren(
+                            mapOf(
+                                "status" to "IN_PROGRESS",
+                                "lastActivityAt" to ServerValue.TIMESTAMP
+                            )
+                        )
                         cont.resume(AppResult.Success(Unit))
                     }
                 }
@@ -446,10 +564,13 @@ class FirebaseRoomRepository(
     }
 
     override fun registerPresence(roomId: String, playerId: String) {
-        val playerRef = roomsRef.child(roomId).child("players").child(playerId)
         val connectedRef = database.getReference(".info/connected")
+        activePresenceListener?.let { prev ->
+            connectedRef.removeEventListener(prev)
+        }
 
-        connectedRef.addValueEventListener(object : ValueEventListener {
+        val playerRef = roomsRef.child(roomId).child("players").child(playerId)
+        val listener = object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val isConnected = snapshot.getValue(Boolean::class.java) ?: false
                 if (isConnected) {
@@ -461,7 +582,53 @@ class FirebaseRoomRepository(
             }
 
             override fun onCancelled(error: DatabaseError) = Unit
-        })
+        }
+        activePresenceListener = listener
+        activePresenceRoomId = roomId
+        connectedRef.addValueEventListener(listener)
+    }
+
+    private fun parseRoomSettings(settingsSnap: DataSnapshot): RoomSettings {
+        val maxPlayers = settingsSnap.child("maxPlayers").getValue(Int::class.java) ?: 8
+        val rounds = settingsSnap.child("rounds").getValue(Int::class.java) ?: 3
+        val drawTimeSeconds = settingsSnap.child("drawTimeSeconds").getValue(Int::class.java) ?: 60
+        val difficultyStr = settingsSnap.child("wordDifficulty").getValue(String::class.java) ?: "MEDIUM"
+        val difficulty = runCatching { WordDifficulty.valueOf(difficultyStr) }.getOrDefault(WordDifficulty.MEDIUM)
+        return RoomSettings(
+            maxPlayers = maxPlayers,
+            rounds = rounds,
+            drawTimeSeconds = drawTimeSeconds,
+            wordDifficulty = difficulty
+        )
+    }
+
+    private fun parsePlayersSnapshot(playersSnap: DataSnapshot, hostId: String): List<Player> {
+        val players = mutableListOf<Player>()
+        for (child in playersSnap.children) {
+            val childKey = child.key ?: continue
+            val playerId = child.child("id").getValue(String::class.java)?.takeIf { it.isNotBlank() } ?: childKey
+            val name = child.child("name").getValue(String::class.java)?.takeIf { it.isNotBlank() } ?: "Player"
+            val avatarStr = child.child("avatarId").getValue(String::class.java) ?: "CAT"
+            val avatarId = runCatching { AvatarId.valueOf(avatarStr) }.getOrDefault(AvatarId.CAT)
+            val isHost = child.child("isHost").getValue(Boolean::class.java) ?: (playerId == hostId)
+            val score = child.child("score").getValue(Int::class.java) ?: 0
+            val isConnected = child.child("isConnected").getValue(Boolean::class.java) ?: true
+            val isDeparted = child.child("isDeparted").getValue(Boolean::class.java) ?: false
+
+            players.add(
+                Player(
+                    id = playerId,
+                    name = name,
+                    avatarId = avatarId,
+                    isHost = isHost,
+                    score = score,
+                    isConnected = isConnected,
+                    isDeparted = isDeparted
+                )
+            )
+        }
+        players.sortWith(compareByDescending<Player> { it.isHost }.thenBy { it.name })
+        return players
     }
 
     private fun parseRoomSnapshot(snapshot: DataSnapshot, additionalPlayer: FirebasePlayerDto? = null): Room {
@@ -593,6 +760,7 @@ class FirebaseRoomRepository(
                         Log.w("FirebaseRoomRepository", "Failed to set status CLOSED: ${statusErr.message}")
                     }
 
+                    roomTimersRef.child(roomId).removeValue()
                     roomsRef.child(roomId).removeValue { roomErr, _ ->
                         if (roomErr != null) {
                             continuation.resume(AppResult.Error(roomErr.message))

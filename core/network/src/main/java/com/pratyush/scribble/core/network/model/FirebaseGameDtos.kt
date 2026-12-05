@@ -5,6 +5,7 @@ import com.google.firebase.database.PropertyName
 import com.pratyush.scribble.core.model.DrawingPoint
 import com.pratyush.scribble.core.model.DrawingStroke
 import com.pratyush.scribble.core.model.DrawingTool
+import kotlin.math.roundToInt
 
 @IgnoreExtraProperties
 data class FirebaseStrokeDto(
@@ -37,8 +38,8 @@ data class FirebaseStrokeDto(
         fun fromDrawingStroke(stroke: DrawingStroke, turnId: String, drawerId: String, seq: Long): FirebaseStrokeDto {
             val flatPts = ArrayList<Float>(stroke.points.size * 2)
             for (p in stroke.points) {
-                flatPts.add(p.x)
-                flatPts.add(p.y)
+                flatPts.add((p.x * 10000f).roundToInt() / 10000f)
+                flatPts.add((p.y * 10000f).roundToInt() / 10000f)
             }
             return FirebaseStrokeDto(
                 id = stroke.id,
